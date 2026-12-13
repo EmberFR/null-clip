@@ -20,12 +20,16 @@ import struct
 import select
 import signal
 import ctypes
+import hashlib
+import tempfile
+import urllib.error
 import urllib.request
 import subprocess
 import threading
 from pathlib import Path
 
 APP_VERSION = "1.0.0"
+GITHUB_REPO = "EmberFR/null-clip"
 
 DESKTOP_ENTRY_CONTENT = """[Desktop Entry]
 Type=Application
@@ -55,12 +59,14 @@ CONFIG_DIR = Path.home() / ".config" / "null-clips"
 CONFIG_PATH = CONFIG_DIR / "settings.json"
 LINKS_PATH = CONFIG_DIR / "shared_links.json"
 TAGS_PATH = CONFIG_DIR / "clip_tags.json"
+UPDATE_STATE_PATH = CONFIG_DIR / "update_state.json"
 DEFAULT_FOLDER = Path.home() / "Videos" / "null-clips"
 AUTOSTART_DESKTOP_PATH = Path.home() / ".config" / "autostart" / "null-clips.desktop"
 PERSISTENT_BIN_PATH = Path.home() / ".local" / "bin" / "null-clips"
 C_DAEMON_BIN_PATH = Path.home() / ".local" / "bin" / "null-clips-daemon"
 DAEMON_PID_PATH = Path(f"/tmp/null-clips-daemon-{os.getuid()}.pid")
 GSR_PID_PATH = Path(f"/tmp/null-clips-gsr-{os.getuid()}.pid")
+GSR_LOG_PATH = Path(f"/tmp/null-clips-gsr-{os.getuid()}.log")
 SAVE_LOCK_PATH = Path(f"/tmp/null-clips-save-{os.getuid()}.lock")
 CHIME_WAV_PATH = Path("/tmp/null-clips-chime.wav")
 
@@ -738,10 +744,136 @@ def prepare_mic_device(selected_id: str) -> str:
     return mic_dev or "default_input"
 
 
+def is_wayland_session() -> bool:
+    return (
+        os.environ.get("XDG_SESSION_TYPE", "").strip().lower() == "wayland"
+        or bool(os.environ.get("WAYLAND_DISPLAY", "").strip())
+    )
+
+
+def find_cap_tool(name: str) -> str:
+    found = shutil.which(name)
+    if found:
+        return found
+    for prefix in ("/usr/sbin", "/sbin", "/usr/bin", "/bin"):
+        cand = os.path.join(prefix, name)
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return ""
+
+
+def get_gsr_binary_path() -> str:
+    found = shutil.which("gpu-screen-recorder")
+    if not found:
+        return ""
+    try:
+        return os.path.realpath(found)
+    except Exception:
+        return found
+
+
+def has_cap_sys_admin(bin_path: str) -> bool:
+    """
+    Check whether bin_path has effective+permitted cap_sys_admin (cap_sys_admin=ep / +ep).
+    Uses `getcap` first and falls back to reading Linux security.capability xattr directly.
+    """
+    if not bin_path or not os.path.exists(bin_path):
+        return False
+    real_path = os.path.realpath(bin_path)
+    getcap_bin = find_cap_tool("getcap")
+    if getcap_bin:
+        try:
+            res = subprocess.run(
+                [getcap_bin, real_path],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            out = (res.stdout or "").strip().lower()
+            if res.returncode == 0 and out:
+                if re.search(r"cap_sys_admin\S*[=+][a-z]*(ep|pe)", out):
+                    return True
+                return False
+        except Exception:
+            pass
+    # Fallback: parse VFS security.capability extended attribute (CAP_SYS_ADMIN = bit 21)
+    try:
+        raw = os.getxattr(real_path, "security.capability")
+        if len(raw) >= 12:
+            magic, perm_lo, _inh_lo = struct.unpack_from("<III", raw, 0)
+            is_effective = bool(magic & 0x1)
+            has_perm = bool(perm_lo & (1 << 21))
+            return is_effective and has_perm
+    except Exception:
+        pass
+    return False
+
+
+def check_gsr_drm_capabilities() -> dict:
+    bin_path = get_gsr_binary_path()
+    installed = bool(bin_path)
+    wayland = is_wayland_session()
+    has_cap = has_cap_sys_admin(bin_path) if installed else False
+    needs_cap = installed and wayland and not has_cap
+    fix_cmd = "sudo setcap cap_sys_admin+ep $(which gpu-screen-recorder)"
+    return {
+        "installed": installed,
+        "bin_path": bin_path,
+        "is_wayland": wayland,
+        "has_cap_sys_admin": has_cap,
+        "needs_cap": needs_cap,
+        "fix_cmd": fix_cmd,
+    }
+
+
+def read_gsr_last_error() -> str:
+    try:
+        if not GSR_LOG_PATH.exists():
+            return ""
+        text = GSR_LOG_PATH.read_text(errors="replace")
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        for ln in reversed(lines):
+            low = ln.lower()
+            if "error" in low or "failed" in low or "permission" in low or "denied" in low or "invalid argument" in low:
+                return ln[:200]
+        return lines[-1][:200] if lines else ""
+    except Exception:
+        return ""
+
+
+def _is_gsr_permission_error(log_text: str) -> bool:
+    low = (log_text or "").lower()
+    keywords = (
+        "cap_sys_admin",
+        "permission denied",
+        "operation not permitted",
+        "setcap",
+        "must be run as root",
+        "drm",
+        "kms",
+        "error alloc buffers",
+        "dmabuf",
+        "cannot open /dev/dri",
+        "portal operation not allowed",
+    )
+    return any(k in low for k in keywords)
+
+
 def is_pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
-    return Path(f"/proc/{pid}").exists()
+    status_path = Path(f"/proc/{pid}/status")
+    if not status_path.exists():
+        return False
+    try:
+        for line in status_path.read_text().splitlines():
+            if line.startswith("State:"):
+                state_code = line.split(":", 1)[1].strip()[:1]
+                return state_code not in ("Z", "X", "x")
+    except Exception:
+        return False
+    return True
 
 
 def get_running_gsr_pid() -> int:
@@ -750,17 +882,25 @@ def get_running_gsr_pid() -> int:
             pid = int(GSR_PID_PATH.read_text().strip())
             if is_pid_alive(pid):
                 comm = Path(f"/proc/{pid}/comm").read_text().strip()
-                if "gpu-screen" in comm or "gsr" in comm:
+                if "gpu-screen-rec" in comm:
                     return pid
+            else:
+                GSR_PID_PATH.unlink(missing_ok=True)
     except Exception:
         pass
     try:
         for entry in os.scandir("/proc"):
             if not entry.name.isdigit():
                 continue
-            comm = Path(f"/proc/{entry.name}/comm").read_text().strip()
+            pid = int(entry.name)
+            if not is_pid_alive(pid):
+                continue
+            try:
+                comm = Path(f"/proc/{pid}/comm").read_text().strip()
+            except Exception:
+                continue
             if "gpu-screen-rec" in comm:
-                return int(entry.name)
+                return pid
     except Exception:
         pass
     return 0
@@ -808,9 +948,40 @@ def stop_background_daemon():
         pass
 
 
-def start_gsr_replay_buffer(cfg: dict, prefer_direct_screen: bool = False) -> int:
-    """Start gpu-screen-recorder in low-RAM replay buffer mode and return its PID."""
+def start_gsr_replay_buffer(
+    cfg: dict,
+    prefer_direct_screen: bool = True,
+    verify_seconds: float = 1.6,
+) -> dict:
+    """
+    Start gpu-screen-recorder in low-RAM replay buffer mode, check cap_sys_admin on Wayland,
+    and verify the process stays alive for at least 1.5-2s.
+    Never silently falls back to broken `-w portal` when DRM capabilities are missing.
+    Returns dict: {"ok": bool, "pid": int, "error": str, "needs_cap": bool, "mode": str}
+    """
     stop_all_gsr_processes()
+    cap_info = check_gsr_drm_capabilities()
+    if not cap_info["installed"]:
+        return {
+            "ok": False,
+            "pid": 0,
+            "needs_cap": False,
+            "mode": "screen",
+            "error": "gpu-screen-recorder is not installed. Click 'Install Dependencies' above.",
+        }
+
+    if cap_info["needs_cap"]:
+        return {
+            "ok": False,
+            "pid": 0,
+            "needs_cap": True,
+            "mode": "screen",
+            "error": (
+                "Missing cap_sys_admin+ep on gpu-screen-recorder (required on Wayland/NVIDIA). "
+                f"Click 'Fix DRM Permissions' or run: {cap_info['fix_cmd']}"
+            ),
+        }
+
     out_dir = Path(cfg.get("outputDir", str(DEFAULT_FOLDER))).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
     cleanup_disk_replay_junk(out_dir)
@@ -819,7 +990,7 @@ def start_gsr_replay_buffer(cfg: dict, prefer_direct_screen: bool = False) -> in
     fps = str(cfg.get("fps", "60"))
     res = str(cfg.get("resolution", "1280x720"))
     kbps = "2500" if res == "1280x720" else "4000"
-    target_win = "screen" if prefer_direct_screen else "portal"
+    target_win = "screen" if (prefer_direct_screen or cap_info["is_wayland"]) else "screen"
 
     inc_desktop = bool(cfg.get("desktopAudio", True))
     inc_mic = bool(cfg.get("includeMic", True))
@@ -860,53 +1031,112 @@ def start_gsr_replay_buffer(cfg: dict, prefer_direct_screen: bool = False) -> in
         "no",
     ] + audio_args + ["-o", str(out_dir)]
 
-    proc = subprocess.Popen(
-        cmd,
-        env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    time.sleep(0.6)
-
-    if proc.poll() is not None:
-        fallback_win = "portal"
-        cmd_fb = [
-            "gpu-screen-recorder",
-            "-w",
-            fallback_win,
-            "-s",
-            res,
-            "-f",
-            fps,
-            "-r",
-            sec,
-            "-k",
-            "h264",
-            "-c",
-            "mp4",
-            "-q",
-            "medium",
-        ] + audio_args + ["-o", str(out_dir)]
+    log_file = None
+    try:
+        log_file = open(GSR_LOG_PATH, "wb")
         proc = subprocess.Popen(
-            cmd_fb,
+            cmd,
             env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            stdout=log_file,
+            stderr=log_file,
             start_new_session=True,
         )
+    except Exception as e:
+        if log_file is not None:
+            try:
+                log_file.close()
+            except Exception:
+                pass
+        return {
+            "ok": False,
+            "pid": 0,
+            "needs_cap": False,
+            "mode": target_win,
+            "error": f"Failed to launch gpu-screen-recorder: {e}",
+        }
+    finally:
+        if log_file is not None:
+            try:
+                log_file.close()
+            except Exception:
+                pass
+
+    # Verify gpu-screen-recorder stays alive for at least 1.5-2s before reporting success
+    deadline = time.monotonic() + max(1.2, float(verify_seconds))
+    exited_rc = None
+    while time.monotonic() < deadline:
+        rc = proc.poll()
+        if rc is not None:
+            exited_rc = rc
+            break
+        if not is_pid_alive(proc.pid):
+            exited_rc = proc.poll()
+            if exited_rc is None:
+                exited_rc = -1
+            break
+        time.sleep(0.15)
+
+    if exited_rc is None:
+        rc = proc.poll()
+        if rc is not None or not is_pid_alive(proc.pid):
+            exited_rc = rc if rc is not None else -1
+
+    if exited_rc is not None:
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
+        try:
+            GSR_PID_PATH.unlink(missing_ok=True)
+        except Exception:
+            pass
+        log_text = ""
+        try:
+            if GSR_LOG_PATH.exists():
+                log_text = GSR_LOG_PATH.read_text(errors="replace")
+        except Exception:
+            pass
+        last_err = read_gsr_last_error()
+        perm_err = _is_gsr_permission_error(log_text) or not has_cap_sys_admin(cap_info["bin_path"])
+        if perm_err and cap_info["is_wayland"]:
+            detail = f" ({last_err})" if last_err else ""
+            return {
+                "ok": False,
+                "pid": 0,
+                "needs_cap": True,
+                "mode": target_win,
+                "error": (
+                    f"gpu-screen-recorder -w screen failed with DRM permission error{detail}. "
+                    f"Run: {cap_info['fix_cmd']}"
+                ),
+            }
+        detail = last_err or f"exit code {exited_rc}"
+        return {
+            "ok": False,
+            "pid": 0,
+            "needs_cap": False,
+            "mode": target_win,
+            "error": f"gpu-screen-recorder exited immediately: {detail}",
+        }
 
     try:
         GSR_PID_PATH.write_text(str(proc.pid))
     except Exception:
         pass
-    return proc.pid
+    return {
+        "ok": True,
+        "pid": proc.pid,
+        "needs_cap": False,
+        "mode": target_win,
+        "error": "",
+    }
 
 
 def send_save_signal_to_gsr(target_seconds: int, use_rt_signal: bool = True) -> bool:
     """Trigger replay save on running gpu-screen-recorder using exact-timestamp signal when supported."""
     pid = get_running_gsr_pid()
-    if pid <= 0:
+    if pid <= 0 or not is_pid_alive(pid):
         return False
     sig = signal.SIGUSR1
     if use_rt_signal and hasattr(signal, "SIGRTMIN"):
@@ -918,8 +1148,7 @@ def send_save_signal_to_gsr(target_seconds: int, use_rt_signal: bool = True) -> 
         os.kill(pid, sig)
         return True
     except Exception:
-        res = subprocess.run(["killall", "-SIGUSR1", "gpu-screen-recorder"], check=False)
-        return res.returncode == 0
+        return False
 
 
 def _extract_upload_url(raw_out: str) -> str:
@@ -1148,6 +1377,16 @@ def wait_for_new_clip_inotify(out_dir: Path, before_names: set, target_sec: int,
                         pass
 
             elapsed = timeout_sec - (deadline - time.monotonic())
+            if get_running_gsr_pid() <= 0:
+                # Recorder died mid-save; check one last time for any completed file then abort
+                for f in get_clip_files(out_dir):
+                    if f.name not in before_names:
+                        try:
+                            if f.stat().st_size > 1024:
+                                return f
+                        except Exception:
+                            pass
+                return None
             if not sent_fallback_sig and elapsed >= 0.85 and int(target_sec) in (30, 60):
                 sent_fallback_sig = True
                 send_save_signal_to_gsr(target_sec, use_rt_signal=False)
@@ -1177,19 +1416,40 @@ def wait_for_new_clip_inotify(out_dir: Path, before_names: set, target_sec: int,
     return None
 
 
-def save_replay_clip_file(cfg: dict):
+def save_replay_clip_with_status(cfg: dict):
     """
     Trigger gpu-screen-recorder save, detect completion via Linux kernel inotify,
     auto-rename with active Game Tag, and enforce exact clip duration.
-    Uses a lock timestamp so simultaneous compositor + evdev triggers never double-save.
+    Verifies gpu-screen-recorder is actually alive before and during save — never
+    claims success if the recorder exited or no clip file was written.
+    Returns (Path | None, error_message: str).
     """
     now = time.time()
     try:
         if SAVE_LOCK_PATH.exists() and (now - SAVE_LOCK_PATH.stat().st_mtime) < 1.5:
-            return None
+            return None, "locked"
         SAVE_LOCK_PATH.write_text(str(now))
     except Exception:
         pass
+
+    osd_on = bool(cfg.get("osdNotifications", True))
+    gsr_pid = get_running_gsr_pid()
+    if gsr_pid <= 0 or not is_pid_alive(gsr_pid):
+        cap_info = check_gsr_drm_capabilities()
+        if cap_info["needs_cap"]:
+            err = (
+                "Replay buffer is not running — missing cap_sys_admin+ep on gpu-screen-recorder. "
+                f"Run: {cap_info['fix_cmd']}"
+            )
+        else:
+            last_err = read_gsr_last_error()
+            err = (
+                f"Replay buffer is not running (gpu-screen-recorder exited: {last_err})"
+                if last_err
+                else "Replay buffer is not running (gpu-screen-recorder is stopped)."
+            )
+        send_desktop_notification("null-clips · Save Failed", err, enabled=osd_on)
+        return None, err
 
     out_dir = Path(cfg.get("outputDir", str(DEFAULT_FOLDER))).expanduser()
     target_sec = int(cfg.get("seconds", "30"))
@@ -1197,38 +1457,61 @@ def save_replay_clip_file(cfg: dict):
     before = set(p.name for p in get_clip_files(out_dir))
 
     if not send_save_signal_to_gsr(target_sec, use_rt_signal=True):
-        return None
-
-    if cfg.get("soundEnabled", True):
-        play_clip_chime()
+        err = "Replay buffer stopped before save signal could be delivered."
+        send_desktop_notification("null-clips · Save Failed", err, enabled=osd_on)
+        return None, err
 
     newest = wait_for_new_clip_inotify(out_dir, before, target_sec, timeout_sec=4.4)
 
     if newest is None:
         files = get_clip_files(out_dir)
-        if files and (time.time() - files[0].stat().st_mtime) < 6.0:
-            newest = files[0]
+        for f in files:
+            if f.name not in before and (time.time() - f.stat().st_mtime) < 6.0:
+                try:
+                    if f.stat().st_size > 1024:
+                        newest = f
+                        break
+                except Exception:
+                    pass
 
-    if newest is not None:
-        enforce_exact_clip_duration(newest, target_sec)
-        if cfg.get("autoRenameWithGame", True):
-            newest = rename_clip_with_game_prefix(newest, detected_game)
-        set_clip_tag(newest, detected_game)
-        pruned = enforce_folder_size_cap(out_dir, cfg.get("folderSizeCapGb", "0"), keep_newest=newest)
-        osd_on = bool(cfg.get("osdNotifications", True))
-        prune_note = f" · Pruned {pruned} old clip(s)" if pruned > 0 else ""
-        send_desktop_notification(
-            f"null-clips · Saved {target_sec}s Clip",
-            f"[{detected_game}] {newest.name}{prune_note}",
-            enabled=osd_on,
-        )
+    if newest is None or not newest.exists():
+        if get_running_gsr_pid() <= 0:
+            last_err = read_gsr_last_error()
+            err = (
+                f"gpu-screen-recorder exited ({last_err}) — clip was NOT saved."
+                if last_err
+                else "gpu-screen-recorder exited — clip was NOT saved."
+            )
+        else:
+            err = "No clip file was written by gpu-screen-recorder."
+        send_desktop_notification("null-clips · Save Failed", err, enabled=osd_on)
+        return None, err
 
+    if cfg.get("soundEnabled", True):
+        play_clip_chime()
+
+    enforce_exact_clip_duration(newest, target_sec)
+    if cfg.get("autoRenameWithGame", True):
+        newest = rename_clip_with_game_prefix(newest, detected_game)
+    set_clip_tag(newest, detected_game)
+    pruned = enforce_folder_size_cap(out_dir, cfg.get("folderSizeCapGb", "0"), keep_newest=newest)
+    prune_note = f" · Pruned {pruned} old clip(s)" if pruned > 0 else ""
+    send_desktop_notification(
+        f"null-clips · Saved {target_sec}s Clip",
+        f"[{detected_game}] {newest.name}{prune_note}",
+        enabled=osd_on,
+    )
+    return newest, ""
+
+
+def save_replay_clip_file(cfg: dict):
+    newest, _err = save_replay_clip_with_status(cfg)
     return newest
 
 
 def trigger_save_and_postprocess(cfg: dict):
     """Full headless save + Game Tag + Auto-Discord upload & clipboard copy."""
-    newest = save_replay_clip_file(cfg)
+    newest, _err = save_replay_clip_with_status(cfg)
     osd_on = bool(cfg.get("osdNotifications", True))
     if newest is not None and cfg.get("autoShareDiscord", False):
         try:
@@ -1324,7 +1607,13 @@ def run_headless_background_daemon(auto_start_gsr: bool = False):
     register_compositor_shortcut(cfg.get("hotkey", "F8"))
 
     if auto_start_gsr and not game_only and get_running_gsr_pid() == 0 and shutil.which("gpu-screen-recorder"):
-        start_gsr_replay_buffer(cfg, prefer_direct_screen=True)
+        res = start_gsr_replay_buffer(cfg, prefer_direct_screen=True)
+        if not res["ok"]:
+            send_desktop_notification(
+                "null-clips · Replay Buffer Failed",
+                res["error"],
+                enabled=bool(cfg.get("osdNotifications", True)),
+            )
 
     # If C daemon is available and game_only is off, exec directly into the ~0.8 MB native C binary!
     if not game_only:
@@ -1357,6 +1646,7 @@ def run_headless_background_daemon(auto_start_gsr: bool = False):
 
     last_trigger = 0.0
     last_game_check = 0.0
+    last_start_fail = 0.0
     target_code = KEYCODE_MAP.get(cfg.get("hotkey", "F8"), 66)
 
     while running:
@@ -1368,8 +1658,15 @@ def run_headless_background_daemon(auto_start_gsr: bool = False):
             if game_only and shutil.which("gpu-screen-recorder"):
                 active_game = detect_active_game()
                 gsr_alive = get_running_gsr_pid() > 0
-                if active_game != "Desktop" and not gsr_alive:
-                    start_gsr_replay_buffer(cfg, prefer_direct_screen=True)
+                if active_game != "Desktop" and not gsr_alive and (now - last_start_fail) >= 30.0:
+                    res = start_gsr_replay_buffer(cfg, prefer_direct_screen=True)
+                    if not res["ok"]:
+                        last_start_fail = now
+                        send_desktop_notification(
+                            "null-clips · Replay Buffer Failed",
+                            res["error"],
+                            enabled=bool(cfg.get("osdNotifications", True)),
+                        )
                 elif active_game == "Desktop" and gsr_alive:
                     stop_all_gsr_processes()
 
@@ -1448,6 +1745,453 @@ StartupNotify=false
         return f"Start on Boot error: {e}"
 
 
+# ==============================================================================
+# Self-Updater & GitHub Version / Commit Checker (EmberFR/null-clip)
+# ==============================================================================
+def parse_semver(ver: str) -> tuple:
+    raw = (ver or "").strip().lstrip("vV")
+    m = re.match(r"^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-+](.+))?$", raw)
+    if not m:
+        return ((0, 0, 0), 0, raw)
+    major = int(m.group(1) or 0)
+    minor = int(m.group(2) or 0)
+    patch = int(m.group(3) or 0)
+    pre = (m.group(4) or "").strip()
+    is_stable = 1 if not pre else 0
+    return ((major, minor, patch), is_stable, pre)
+
+
+def is_appimage_file(path: str) -> bool:
+    try:
+        data = Path(path).read_bytes()
+        return data.startswith(b"\x7fELF") and b"#__NC_PY__\n" in data
+    except Exception:
+        return False
+
+
+def get_local_python_payload(exe_path: str) -> bytes:
+    try:
+        data = Path(exe_path).read_bytes()
+        marker = b"#__NC_PY__\n"
+        if marker in data:
+            return data.split(marker, 1)[1]
+        return data
+    except Exception:
+        return b""
+
+
+def git_blob_sha1(data: bytes) -> str:
+    if not data:
+        return ""
+    header = f"blob {len(data)}\0".encode("ascii")
+    return hashlib.sha1(header + data).hexdigest()
+
+
+def get_local_git_info(exe_path: str) -> dict:
+    info = {"is_repo": False, "repo_dir": "", "head_sha": ""}
+    if not shutil.which("git"):
+        return info
+    try:
+        parent = str(Path(exe_path).resolve().parent)
+        res = subprocess.run(
+            ["git", "-C", parent, "rev-parse", "--is-inside-work-tree"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip() == "true":
+            head = subprocess.run(
+                ["git", "-C", parent, "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if head.returncode == 0 and head.stdout.strip():
+                info["is_repo"] = True
+                info["repo_dir"] = parent
+                info["head_sha"] = head.stdout.strip()
+    except Exception:
+        pass
+    return info
+
+
+def _is_git_ancestor(repo_dir: str, maybe_ancestor_sha: str) -> bool:
+    if not repo_dir or not maybe_ancestor_sha or not shutil.which("git"):
+        return False
+    try:
+        res = subprocess.run(
+            ["git", "-C", repo_dir, "merge-base", "--is-ancestor", maybe_ancestor_sha, "HEAD"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+            check=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def _github_api_json(url: str, timeout: float = 10.0):
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": f"null-clips/{APP_VERSION}",
+            "Accept": "application/vnd.github+json",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as e:
+        body = ""
+        try:
+            body = e.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        if e.code == 403 and "rate limit" in body.lower():
+            raise RuntimeError("GitHub API rate limit exceeded (HTTP 403). Try again later.")
+        raise RuntimeError(f"GitHub API HTTP {e.code} for {url}")
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"Network error contacting GitHub: {e.reason}")
+
+
+def _download_bytes(url: str, timeout: float = 30.0) -> bytes:
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": f"null-clips/{APP_VERSION}"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read()
+    except Exception as urllib_err:
+        if shutil.which("curl"):
+            res = subprocess.run(
+                ["curl", "-fsSL", "--max-time", str(int(timeout)), "-A", f"null-clips/{APP_VERSION}", url],
+                capture_output=True,
+                timeout=timeout + 5,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout:
+                return res.stdout
+        raise RuntimeError(f"Download failed ({url}): {urllib_err}")
+
+
+def check_for_updates(timeout: float = 10.0) -> dict:
+    """
+    Check EmberFR/null-clip on GitHub for both newer releases (semver) and newer commits
+    on `main`. Never fails silently — always returns structured status or exact error.
+    """
+    exe_path = get_self_executable_path()
+    local_payload = get_local_python_payload(exe_path)
+    local_blob_sha = git_blob_sha1(local_payload)
+    update_state = load_json_dict(UPDATE_STATE_PATH)
+    git_info = get_local_git_info(exe_path)
+    known_installed_commits = {
+        c
+        for c in (
+            git_info.get("head_sha"),
+            str(update_state.get("installedCommit") or ""),
+            str(update_state.get("installedFileCommit") or ""),
+        )
+        if c
+    }
+    local_commit = git_info.get("head_sha") or str(
+        update_state.get("installedFileCommit") or update_state.get("installedCommit") or ""
+    )
+
+    release_tag = ""
+    release_url = f"https://github.com/{GITHUB_REPO}/releases/latest"
+    appimage_url = ""
+    commit_sha = ""
+    commit_msg = ""
+    commit_url = f"https://github.com/{GITHUB_REPO}/commits/main"
+    remote_blob_sha = ""
+    errors = []
+
+    # 1. Check GitHub Releases (latest stable, fallback to releases list)
+    try:
+        rel = _github_api_json(f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest", timeout=timeout)
+        if isinstance(rel, dict):
+            release_tag = str(rel.get("tag_name") or "").strip()
+            release_url = str(rel.get("html_url") or release_url)
+            for asset in rel.get("assets") or []:
+                if isinstance(asset, dict) and asset.get("name") in ("null-clips.AppImage", "null-clips-x86_64.AppImage"):
+                    appimage_url = str(asset.get("browser_download_url") or "")
+                    if asset.get("name") == "null-clips.AppImage":
+                        break
+    except Exception as e:
+        if "HTTP 404" in str(e):
+            try:
+                rels = _github_api_json(f"https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=1", timeout=timeout)
+                if isinstance(rels, list) and rels and isinstance(rels[0], dict):
+                    release_tag = str(rels[0].get("tag_name") or "").strip()
+                    release_url = str(rels[0].get("html_url") or release_url)
+            except Exception as e2:
+                errors.append(str(e2))
+        else:
+            errors.append(str(e))
+
+    # 2. Check latest commit touching null-clips.py on main (and repo HEAD commit on main)
+    try:
+        commits = _github_api_json(
+            f"https://api.github.com/repos/{GITHUB_REPO}/commits?sha=main&path=null-clips.py&per_page=1",
+            timeout=timeout,
+        )
+        if not (isinstance(commits, list) and commits):
+            commits = _github_api_json(
+                f"https://api.github.com/repos/{GITHUB_REPO}/commits?sha=main&per_page=1",
+                timeout=timeout,
+            )
+        if isinstance(commits, list) and commits and isinstance(commits[0], dict):
+            c0 = commits[0]
+            commit_sha = str(c0.get("sha") or "").strip()
+            commit_url = str(c0.get("html_url") or commit_url)
+            commit_msg = str((c0.get("commit") or {}).get("message") or "").splitlines()[0].strip()[:80]
+    except Exception as e:
+        errors.append(str(e))
+
+    # 3. Fetch remote blob SHA of null-clips.py on main so non-git installs detect code updates accurately
+    if commit_sha:
+        try:
+            meta = _github_api_json(
+                f"https://api.github.com/repos/{GITHUB_REPO}/contents/null-clips.py?ref=main",
+                timeout=timeout,
+            )
+            if isinstance(meta, dict):
+                remote_blob_sha = str(meta.get("sha") or "").strip()
+        except Exception as e:
+            errors.append(str(e))
+
+    if not release_tag and not commit_sha:
+        err_msg = errors[0] if errors else "Could not reach GitHub to check for updates."
+        return {
+            "ok": False,
+            "update_available": False,
+            "update_type": "none",
+            "current_version": APP_VERSION,
+            "current_commit": local_commit[:7] if local_commit else "",
+            "latest_release_tag": "",
+            "latest_release_url": release_url,
+            "release_appimage_url": "",
+            "latest_commit_sha": "",
+            "latest_commit_short": "",
+            "latest_commit_msg": "",
+            "latest_commit_url": commit_url,
+            "summary": f"Update check failed: {err_msg}",
+            "error": err_msg,
+        }
+
+    release_newer = bool(release_tag) and parse_semver(release_tag) > parse_semver(APP_VERSION)
+
+    commit_newer = False
+    if commit_sha:
+        if git_info["is_repo"]:
+            if commit_sha != git_info["head_sha"] and not _is_git_ancestor(git_info["repo_dir"], commit_sha):
+                commit_newer = True
+        else:
+            if remote_blob_sha and local_blob_sha:
+                if remote_blob_sha != local_blob_sha and commit_sha not in known_installed_commits:
+                    commit_newer = True
+            elif known_installed_commits and commit_sha not in known_installed_commits:
+                commit_newer = True
+
+    if release_newer:
+        update_type = "release"
+        summary = f"New release {release_tag} available (current v{APP_VERSION})."
+    elif commit_newer:
+        update_type = "commit"
+        short = commit_sha[:7]
+        msg_part = f" — {commit_msg}" if commit_msg else ""
+        summary = f"New commit {short} on main available{msg_part}."
+    else:
+        update_type = "none"
+        ver_label = f"v{APP_VERSION}"
+        if local_commit:
+            ver_label += f" ({local_commit[:7]})"
+        elif commit_sha:
+            ver_label += f" ({commit_sha[:7]})"
+        summary = f"Up to date: {ver_label}."
+
+    return {
+        "ok": True,
+        "update_available": bool(release_newer or commit_newer),
+        "update_type": update_type,
+        "current_version": APP_VERSION,
+        "current_commit": local_commit[:7] if local_commit else "",
+        "latest_release_tag": release_tag,
+        "latest_release_url": release_url,
+        "release_appimage_url": appimage_url,
+        "latest_commit_sha": commit_sha,
+        "latest_commit_short": commit_sha[:7] if commit_sha else "",
+        "latest_commit_msg": commit_msg,
+        "latest_commit_url": commit_url,
+        "remote_blob_sha": remote_blob_sha,
+        "local_blob_sha": local_blob_sha,
+        "summary": summary,
+        "error": "",
+    }
+
+
+def _validate_python_payload(py_bytes: bytes):
+    if len(py_bytes) < 4000:
+        raise RuntimeError("Downloaded update payload is unexpectedly small or truncated.")
+    if not py_bytes.startswith(b"#!/usr/bin/env python3"):
+        raise RuntimeError("Downloaded update is not a valid null-clips Python script.")
+    try:
+        compile(py_bytes.decode("utf-8"), "null-clips.py", "exec")
+    except Exception as e:
+        raise RuntimeError(f"Downloaded update failed Python syntax validation: {e}")
+
+
+def _install_bytes_to_path(payload: bytes, target_path: Path) -> tuple:
+    """
+    Atomically write payload to target_path with 0755 permissions.
+    Uses pkexec install if target_path is owned by root (e.g. /usr/bin/null-clips).
+    Returns (ok: bool, error: str).
+    """
+    parent = target_path.parent
+    can_direct_write = parent.exists() and os.access(str(parent), os.W_OK) and (
+        not target_path.exists() or os.access(str(target_path), os.W_OK)
+    )
+    if can_direct_write:
+        tmp_path = None
+        try:
+            fd, tmp_name = tempfile.mkstemp(prefix=".null-clips-upd-", dir=str(parent))
+            tmp_path = Path(tmp_name)
+            with os.fdopen(fd, "wb") as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(str(tmp_path), 0o755)
+            os.replace(str(tmp_path), str(target_path))
+            return True, ""
+        except Exception as e:
+            if tmp_path and tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            return False, f"Failed writing {target_path}: {e}"
+
+    # Privileged target (e.g. /usr/bin/null-clips)
+    tmp_path = Path(f"/tmp/null-clips-update-{os.getuid()}-{int(time.time())}")
+    try:
+        tmp_path.write_bytes(payload)
+        os.chmod(str(tmp_path), 0o755)
+        if shutil.which("pkexec"):
+            res = subprocess.run(
+                ["pkexec", "install", "-m", "755", str(tmp_path), str(target_path)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            if res.returncode == 0:
+                tmp_path.unlink(missing_ok=True)
+                return True, ""
+            err_detail = (res.stderr or res.stdout or "").strip()
+            tmp_path.unlink(missing_ok=True)
+            return False, (
+                f"Elevated install to {target_path} failed ({err_detail or 'cancelled'}). "
+                f"You can also update via: git pull && ./install.sh"
+            )
+        tmp_path.unlink(missing_ok=True)
+        return False, f"No write permission for {target_path} and pkexec is unavailable."
+    except Exception as e:
+        tmp_path.unlink(missing_ok=True)
+        return False, f"Failed updating {target_path}: {e}"
+
+
+def perform_self_update(check_info: dict = None, force: bool = False) -> dict:
+    """
+    Download, validate, and atomically apply an update from EmberFR/null-clip.
+    Supports both ELF64 Type-2 AppImage installs and native Python script installs.
+    """
+    info = check_info if isinstance(check_info, dict) and check_info.get("ok") else check_for_updates()
+    if not info.get("ok"):
+        return {"ok": False, "updated": False, "message": info.get("error") or "Update check failed."}
+
+    if not info.get("update_available") and not force:
+        return {"ok": True, "updated": False, "message": info.get("summary") or "Already up to date."}
+
+    target_path = Path(get_self_executable_path()).resolve()
+    running_appimage = is_appimage_file(str(target_path))
+    update_type = info.get("update_type") or ("commit" if force else "none")
+    ref = info.get("latest_release_tag") if update_type == "release" else (info.get("latest_commit_sha") or "main")
+    label = info.get("latest_release_tag") if update_type == "release" else (info.get("latest_commit_short") or "main")
+
+    try:
+        new_payload = b""
+        py_bytes = b""
+
+        if running_appimage and update_type == "release" and info.get("release_appimage_url"):
+            raw_ai = _download_bytes(info["release_appimage_url"], timeout=45.0)
+            marker = b"#__NC_PY__\n"
+            if len(raw_ai) < 10000 or not raw_ai.startswith(b"\x7fELF") or marker not in raw_ai:
+                raise RuntimeError("Downloaded release AppImage failed integrity validation.")
+            py_bytes = raw_ai.split(marker, 1)[1]
+            _validate_python_payload(py_bytes)
+            new_payload = raw_ai
+        else:
+            raw_url = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{ref}/null-clips.py"
+            py_bytes = _download_bytes(raw_url, timeout=30.0)
+            _validate_python_payload(py_bytes)
+            if running_appimage:
+                marker = b"#__NC_PY__\n"
+                cur_bytes = target_path.read_bytes()
+                stub = cur_bytes.split(marker, 1)[0] + marker
+                new_payload = stub + py_bytes
+            else:
+                new_payload = py_bytes
+
+        ok, err = _install_bytes_to_path(new_payload, target_path)
+        if not ok:
+            return {"ok": False, "updated": False, "message": err}
+
+        # Sync ~/.local/bin/null-clips if it exists separately and is writable
+        try:
+            if PERSISTENT_BIN_PATH.exists() and PERSISTENT_BIN_PATH.resolve() != target_path:
+                if os.access(str(PERSISTENT_BIN_PATH), os.W_OK):
+                    if is_appimage_file(str(PERSISTENT_BIN_PATH)):
+                        marker = b"#__NC_PY__\n"
+                        p_stub = PERSISTENT_BIN_PATH.read_bytes().split(marker, 1)[0] + marker
+                        _install_bytes_to_path(p_stub + py_bytes, PERSISTENT_BIN_PATH)
+                    else:
+                        _install_bytes_to_path(py_bytes, PERSISTENT_BIN_PATH)
+        except Exception:
+            pass
+
+        # Invalidate compiled C daemon so any daemon updates recompile cleanly
+        try:
+            C_DAEMON_BIN_PATH.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+        # Persist update state so subsequent checks recognize the installed commit/version
+        ver_match = re.search(r'^APP_VERSION\s*=\s*"([^"]+)"', py_bytes.decode("utf-8", errors="ignore"), re.MULTILINE)
+        installed_ver = ver_match.group(1) if ver_match else (info.get("latest_release_tag") or APP_VERSION).lstrip("vV")
+        save_json_dict(
+            UPDATE_STATE_PATH,
+            {
+                "installedVersion": installed_ver,
+                "installedCommit": info.get("latest_commit_sha") or "",
+                "installedFileCommit": info.get("latest_commit_sha") or "",
+                "installedBlobSha": git_blob_sha1(py_bytes),
+                "updatedAt": int(time.time()),
+            },
+        )
+        return {
+            "ok": True,
+            "updated": True,
+            "target": str(target_path),
+            "label": label,
+            "message": f"Updated null-clips to {label} ({target_path}). Restart to use the new version.",
+        }
+    except Exception as e:
+        return {"ok": False, "updated": False, "message": f"Self-update failed: {e}"}
+
+
 def handle_cli_flags():
     user_args = get_user_cli_args()
     if not user_args:
@@ -1483,7 +2227,7 @@ def handle_cli_flags():
         sys.exit(0)
 
     if flag == "--appimage-updateinfo":
-        print("")
+        print(f"gh-releases-zsync|{GITHUB_REPO.replace('/', '|')}|latest|null-clips.AppImage.zsync")
         sys.exit(0)
 
     if flag in ("--appimage-version", "--version", "-v"):
@@ -1497,11 +2241,24 @@ def handle_cli_flags():
     if flag in ("--appimage-help", "--help", "-h"):
         print(
             f"null-clips v{APP_VERSION}\n"
-            "  --background   Run headless 30s replay daemon (no GTK3 RAM overhead)\n"
-            "  --save-clip    Save last 30s clip immediately\n"
-            "  --quit         Stop background daemon and replay buffer"
+            "  --background     Run headless 30s replay daemon (no GTK3 RAM overhead)\n"
+            "  --save-clip      Save last 30s clip immediately\n"
+            "  --check-update   Check EmberFR/null-clip on GitHub for new releases/commits\n"
+            "  --update         Download and apply the latest update (--force to reinstall)\n"
+            "  --quit           Stop background daemon and replay buffer"
         )
         sys.exit(0)
+
+    if flag == "--check-update":
+        info = check_for_updates()
+        print(info["summary"])
+        sys.exit(0 if info["ok"] else 1)
+
+    if flag == "--update":
+        force = "--force" in user_args[1:]
+        res = perform_self_update(force=force)
+        print(res["message"])
+        sys.exit(0 if res["ok"] else 1)
 
     if flag == "--save-clip":
         trigger_save_and_postprocess(load_settings())
@@ -1589,6 +2346,30 @@ window, dialog {
     padding: 8px 12px;
     color: #a5b4fc;
 }
+.status-error {
+    background-color: #251319;
+    border: 1px solid #be123c;
+    color: #fda4af;
+}
+.warn-banner {
+    background-color: #261c10;
+    border: 1px solid #b45309;
+    border-radius: 8px;
+    padding: 8px 10px;
+}
+.warn-text {
+    font-size: 12px;
+    color: #fde68a;
+}
+.btn-warn {
+    background-image: none;
+    background-color: #d97706;
+    color: #ffffff;
+    font-weight: 600;
+    border-radius: 7px;
+    padding: 5px 10px;
+    border: 1px solid #f59e0b;
+}
 entry, combobox button {
     background-color: #12141a;
     color: #eceef2;
@@ -1674,6 +2455,11 @@ class NullClipsWindow(Gtk.Window):
         self.uploading_files = set()
         self.running = True
         self.closing_to_bg = False
+        self._starting_buffer = False
+        self._last_game_start_fail = 0.0
+        self._update_check_info = None
+        self._checking_update = False
+        self._applying_update = False
 
         self.connect("delete-event", self.on_window_delete)
         self.connect("destroy", self.on_window_destroy)
@@ -1697,6 +2483,12 @@ class NullClipsWindow(Gtk.Window):
         open_btn.get_style_context().add_class("btn-secondary")
         open_btn.connect("clicked", lambda *_: subprocess.Popen(["xdg-open", str(self.output_dir)]))
         header.pack_end(open_btn, False, False, 0)
+
+        self.update_btn = Gtk.Button(label="Check Update")
+        self.update_btn.get_style_context().add_class("btn-secondary")
+        self.update_btn.set_tooltip_text(f"Check {GITHUB_REPO} on GitHub for new releases or commits")
+        self.update_btn.connect("clicked", self.on_update_clicked)
+        header.pack_end(self.update_btn, False, False, 0)
 
         if not shutil.which("gpu-screen-recorder") or not shutil.which("ffmpeg"):
             deps_btn = Gtk.Button(label="Install Dependencies")
@@ -1856,6 +2648,37 @@ class NullClipsWindow(Gtk.Window):
 
         card.pack_start(toggles2, False, False, 0)
 
+        # DRM Capability Warning Banner (shown on Wayland if cap_sys_admin+ep is missing or -w screen fails)
+        self.cap_warn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.cap_warn_box.get_style_context().add_class("warn-banner")
+        self.cap_warn_box.set_no_show_all(True)
+
+        self.cap_warn_lbl = Gtk.Label(
+            label="Wayland DRM capture requires cap_sys_admin+ep on gpu-screen-recorder (portal fails on GNOME+NVIDIA)."
+        )
+        self.cap_warn_lbl.get_style_context().add_class("warn-text")
+        self.cap_warn_lbl.set_halign(Gtk.Align.START)
+        self.cap_warn_lbl.set_xalign(0.0)
+        self.cap_warn_lbl.set_line_wrap(True)
+        self.cap_warn_lbl.show()
+        self.cap_warn_box.pack_start(self.cap_warn_lbl, True, True, 0)
+
+        self.fix_cap_btn = Gtk.Button(label="Fix DRM Permissions")
+        self.fix_cap_btn.get_style_context().add_class("btn-warn")
+        self.fix_cap_btn.set_tooltip_text("Run: sudo setcap cap_sys_admin+ep $(which gpu-screen-recorder)")
+        self.fix_cap_btn.connect("clicked", self.on_fix_drm_caps)
+        self.fix_cap_btn.show()
+        self.cap_warn_box.pack_end(self.fix_cap_btn, False, False, 0)
+
+        copy_cap_btn = Gtk.Button(label="Copy Cmd")
+        copy_cap_btn.get_style_context().add_class("btn-secondary")
+        copy_cap_btn.set_tooltip_text("Copy sudo setcap command to clipboard")
+        copy_cap_btn.connect("clicked", self.on_copy_drm_cap_cmd)
+        copy_cap_btn.show()
+        self.cap_warn_box.pack_end(copy_cap_btn, False, False, 0)
+
+        card.pack_start(self.cap_warn_box, False, False, 0)
+
         # Action Buttons
         btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.start_btn = Gtk.Button(label="Start Replay Buffer")
@@ -1930,24 +2753,283 @@ class NullClipsWindow(Gtk.Window):
         threading.Thread(target=ensure_c_daemon_binary, daemon=True).start()
         self.start_evdev_thread()
         GLib.timeout_add_seconds(4, self.on_game_only_tick)
+        GLib.timeout_add_seconds(2, self._schedule_startup_update_check)
+        self.refresh_drm_cap_warning()
         self.sync_ui_state()
         self.refresh_clips()
+
+    def _schedule_startup_update_check(self):
+        if self.running:
+            self._check_updates_async(quiet=True)
+        return False
+
+    def refresh_drm_cap_warning(self, force_show: bool = False):
+        cap_info = check_gsr_drm_capabilities()
+        if force_show or cap_info["needs_cap"]:
+            self.cap_warn_lbl.set_text(
+                "Missing cap_sys_admin+ep on gpu-screen-recorder — required on Wayland/NVIDIA "
+                "(-w portal fails on GNOME). Run: sudo setcap cap_sys_admin+ep $(which gpu-screen-recorder)"
+            )
+            self.cap_warn_box.show()
+        else:
+            self.cap_warn_box.hide()
+
+    def on_copy_drm_cap_cmd(self, _btn):
+        cmd = "sudo setcap cap_sys_admin+ep $(which gpu-screen-recorder)"
+        self.copy_to_all_clipboards(cmd)
+        self.set_status(f"Copied command: {cmd}")
+
+    def on_fix_drm_caps(self, _btn):
+        cap_info = check_gsr_drm_capabilities()
+        gsr_bin = cap_info["bin_path"]
+        if not gsr_bin:
+            self.set_status("gpu-screen-recorder not found — install dependencies first.", is_error=True)
+            return
+        setcap_bin = find_cap_tool("setcap")
+        if not setcap_bin:
+            self.set_status(
+                f"setcap tool not found (install libcap). Then run: {cap_info['fix_cmd']}",
+                is_error=True,
+            )
+            return
+        if not shutil.which("pkexec"):
+            self.copy_to_all_clipboards(cap_info["fix_cmd"])
+            self.set_status(
+                f"pkexec not available — copied command to clipboard: {cap_info['fix_cmd']}",
+                is_error=True,
+            )
+            return
+
+        self.fix_cap_btn.set_sensitive(False)
+        self.set_status("Applying cap_sys_admin+ep to gpu-screen-recorder...")
+
+        def worker():
+            targets = [gsr_bin]
+            kms_bin = shutil.which("gsr-kms-server")
+            if kms_bin:
+                kms_real = os.path.realpath(kms_bin)
+                if kms_real != gsr_bin and not has_cap_sys_admin(kms_real):
+                    targets.append(kms_real)
+            quoted = " && ".join(f'"{setcap_bin}" cap_sys_admin+ep "{t}"' for t in targets)
+            res = subprocess.run(
+                ["pkexec", "sh", "-c", quoted],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            new_info = check_gsr_drm_capabilities()
+            err_txt = (res.stderr or res.stdout or "").strip()
+            GLib.idle_add(self._on_fix_drm_caps_done, res.returncode == 0, new_info, err_txt)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_fix_drm_caps_done(self, rc_ok: bool, cap_info: dict, err_txt: str):
+        self.fix_cap_btn.set_sensitive(True)
+        self.refresh_drm_cap_warning()
+        if cap_info["has_cap_sys_admin"]:
+            self.set_status("DRM capability cap_sys_admin+ep applied! Click Start Replay Buffer.")
+        else:
+            detail = f" ({err_txt})" if err_txt else ""
+            self.set_status(
+                f"Could not apply cap_sys_admin+ep{detail}. Run in terminal: {cap_info['fix_cmd']}",
+                is_error=True,
+            )
+        return False
+
+    def on_update_clicked(self, _btn):
+        if self._checking_update or self._applying_update:
+            return
+        if self._update_check_info and self._update_check_info.get("update_available"):
+            self._prompt_and_apply_update(self._update_check_info)
+        else:
+            self._check_updates_async(quiet=False)
+
+    def _check_updates_async(self, quiet: bool = False):
+        if self._checking_update:
+            return
+        self._checking_update = True
+        if not quiet:
+            self.update_btn.set_sensitive(False)
+            self.update_btn.set_label("Checking...")
+            self.set_status(f"Checking {GITHUB_REPO} on GitHub for updates...")
+
+        def worker():
+            info = check_for_updates()
+            GLib.idle_add(self._on_update_check_done, info, quiet)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_update_check_done(self, info: dict, quiet: bool):
+        self._checking_update = False
+        self.update_btn.set_sensitive(True)
+        self._update_check_info = info if info.get("ok") else None
+
+        ctx = self.update_btn.get_style_context()
+        ctx.remove_class("btn-warn")
+        ctx.remove_class("btn-secondary")
+
+        if not info.get("ok"):
+            self.update_btn.set_label("Check Update")
+            ctx.add_class("btn-secondary")
+            if not quiet:
+                self.set_status(info.get("summary") or "Update check failed.", is_error=True)
+            return False
+
+        if info.get("update_available"):
+            tag_or_sha = (
+                info.get("latest_release_tag")
+                if info.get("update_type") == "release"
+                else info.get("latest_commit_short")
+            )
+            self.update_btn.set_label(f"Update ({tag_or_sha})")
+            ctx.add_class("btn-warn")
+            self.set_status(f"{info['summary']} Click 'Update ({tag_or_sha})' to install.")
+            if not quiet:
+                self._prompt_and_apply_update(info)
+        else:
+            self.update_btn.set_label("Check Update")
+            ctx.add_class("btn-secondary")
+            if not quiet:
+                self.set_status(info.get("summary") or f"Up to date (v{APP_VERSION}).")
+        return False
+
+    def _prompt_and_apply_update(self, info: dict):
+        dlg = Gtk.Dialog(
+            title="Update null-clips",
+            transient_for=self,
+            flags=0,
+        )
+        dlg.add_buttons(
+            Gtk.STOCK_CANCEL,
+            Gtk.ResponseType.CANCEL,
+            "Install Update",
+            Gtk.ResponseType.OK,
+        )
+        dlg.set_default_size(420, 150)
+        box = dlg.get_content_area()
+        box.set_spacing(8)
+        box.set_border_width(12)
+
+        detail_lines = [
+            f"Current version: v{info.get('current_version', APP_VERSION)}"
+            + (f" ({info['current_commit']})" if info.get("current_commit") else ""),
+            info.get("summary") or "A new update is available.",
+            f"Target binary: {get_self_executable_path()}",
+        ]
+        lbl = Gtk.Label(label="\n".join(detail_lines))
+        lbl.set_halign(Gtk.Align.START)
+        lbl.set_xalign(0.0)
+        lbl.set_line_wrap(True)
+        box.pack_start(lbl, False, False, 0)
+        dlg.set_default_response(Gtk.ResponseType.OK)
+        dlg.show_all()
+
+        resp = dlg.run()
+        dlg.destroy()
+        if resp != Gtk.ResponseType.OK:
+            return
+
+        self._applying_update = True
+        self.update_btn.set_sensitive(False)
+        self.update_btn.set_label("Updating...")
+        self.set_status("Downloading and validating update from GitHub...")
+
+        def worker():
+            res = perform_self_update(check_info=info, force=False)
+            GLib.idle_add(self._on_update_apply_done, res)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_update_apply_done(self, res: dict):
+        self._applying_update = False
+        self.update_btn.set_sensitive(True)
+        ctx = self.update_btn.get_style_context()
+        if res.get("ok") and res.get("updated"):
+            self._update_check_info = None
+            ctx.remove_class("btn-warn")
+            ctx.add_class("btn-secondary")
+            self.update_btn.set_label("Restart to Apply")
+            self.set_status(res.get("message") or "Update installed! Restart null-clips.")
+
+            dlg = Gtk.MessageDialog(
+                transient_for=self,
+                flags=0,
+                message_type=Gtk.MessageType.INFO,
+                buttons=Gtk.ButtonsType.YES_NO,
+                text="Update Installed",
+            )
+            dlg.format_secondary_text(
+                f"{res.get('message', '')}\n\nRestart null-clips now?"
+            )
+            resp = dlg.run()
+            dlg.destroy()
+            if resp == Gtk.ResponseType.YES:
+                exe = res.get("target") or get_self_executable_path()
+                self.running = False
+                stop_background_daemon()
+                try:
+                    os.execv(exe, [exe])
+                except Exception as e:
+                    self.set_status(f"Updated successfully, please reopen manually ({e}).")
+        elif res.get("ok"):
+            self.update_btn.set_label("Check Update")
+            self.set_status(res.get("message") or "Already up to date.")
+        else:
+            self.update_btn.set_label("Retry Update")
+            self.set_status(res.get("message") or "Update failed.", is_error=True)
+        return False
 
     def on_game_only_tick(self):
         if not self.running:
             return False
-        if self.cfg.get("gameOnlyBuffer", False) and shutil.which("gpu-screen-recorder"):
+        alive = get_running_gsr_pid() > 0
+        # Detect unexpected GSR crash while UI thought buffer was active
+        if not alive and self.save_btn.get_visible() and not self._starting_buffer:
+            self.sync_ui_state(preserve_status=True)
+            last_err = read_gsr_last_error()
+            cap_info = check_gsr_drm_capabilities()
+            if cap_info["needs_cap"]:
+                self.refresh_drm_cap_warning(force_show=True)
+            msg = (
+                f"Replay Buffer stopped unexpectedly ({last_err})"
+                if last_err
+                else "Replay Buffer stopped unexpectedly (gpu-screen-recorder exited)."
+            )
+            self.set_status(msg, is_error=True)
+
+        if self.cfg.get("gameOnlyBuffer", False) and shutil.which("gpu-screen-recorder") and not self._starting_buffer:
             active_game = detect_active_game()
-            alive = get_running_gsr_pid() > 0
-            if active_game != "Desktop" and not alive:
-                start_gsr_replay_buffer(self.cfg, prefer_direct_screen=True)
-                self.sync_ui_state()
-                self.set_status(f"Game detected ({active_game}) — Auto-started {self.cfg.get('seconds', '30')}s Replay Buffer.")
+            now = time.time()
+            if active_game != "Desktop" and not alive and (now - self._last_game_start_fail) >= 30.0:
+                self._starting_buffer = True
+                self.set_status(f"Game detected ({active_game}) — Starting Replay Buffer...")
+
+                def worker(game_label=active_game):
+                    res = start_gsr_replay_buffer(self.cfg, prefer_direct_screen=True)
+                    GLib.idle_add(self._on_game_only_start_done, res, game_label)
+
+                threading.Thread(target=worker, daemon=True).start()
             elif active_game == "Desktop" and alive:
                 stop_all_gsr_processes()
                 self.sync_ui_state()
                 self.set_status("No active game — Replay Buffer auto-paused (0 MB RAM / 0% GPU).")
         return True
+
+    def _on_game_only_start_done(self, res: dict, game_label: str):
+        self._starting_buffer = False
+        if res.get("ok"):
+            self.refresh_drm_cap_warning()
+            self.sync_ui_state()
+            self.set_status(
+                f"Game detected ({game_label}) — Auto-started {self.cfg.get('seconds', '30')}s Replay Buffer."
+            )
+        else:
+            self._last_game_start_fail = time.time()
+            self.sync_ui_state(preserve_status=True)
+            if res.get("needs_cap"):
+                self.refresh_drm_cap_warning(force_show=True)
+            self.set_status(res.get("error") or "Failed to start gpu-screen-recorder.", is_error=True)
+        return False
 
     def _muted_label(self, text: str):
         lbl = Gtk.Label(label=text)
@@ -1957,8 +3039,17 @@ class NullClipsWindow(Gtk.Window):
     def _has_readable_input(self) -> bool:
         return any(os.access(p, os.R_OK) for p in glob.glob("/dev/input/event*"))
 
-    def set_status(self, msg: str):
-        GLib.idle_add(self.status_lbl.set_text, msg)
+    def _apply_status(self, msg: str, is_error: bool = False):
+        ctx = self.status_lbl.get_style_context()
+        if is_error:
+            ctx.add_class("status-error")
+        else:
+            ctx.remove_class("status-error")
+        self.status_lbl.set_text(msg)
+        return False
+
+    def set_status(self, msg: str, is_error: bool = False):
+        GLib.idle_add(self._apply_status, msg, is_error)
 
     def copy_to_all_clipboards(self, text: str):
         copy_text_system_clipboard(text)
@@ -1974,7 +3065,7 @@ class NullClipsWindow(Gtk.Window):
         except Exception:
             pass
 
-    def sync_ui_state(self):
+    def sync_ui_state(self, preserve_status: bool = False):
         alive = get_running_gsr_pid() > 0
         sec = self.sec_combo.get_active_id() or "30"
         hk = self.hk_combo.get_active_id() or "F8"
@@ -1983,17 +3074,21 @@ class NullClipsWindow(Gtk.Window):
             self.save_btn.set_label(f"Save Last {sec}s Clip ({hk})")
             self.save_btn.show()
             self.stop_btn.show()
-            self.status_lbl.set_text(
-                f"Replay Buffer Active ({sec}s, inotify ready) — Press {hk} in-game or close window for 0.8 MB C daemon."
-            )
+            if not preserve_status:
+                self._apply_status(
+                    f"Replay Buffer Active ({sec}s, DRM/inotify ready) — Press {hk} in-game or close window for 0.8 MB C daemon.",
+                    is_error=False,
+                )
         else:
-            self.start_btn.set_label(f"Start {sec}s Replay Buffer")
+            if not self._starting_buffer:
+                self.start_btn.set_label(f"Start {sec}s Replay Buffer")
             self.start_btn.show()
             self.save_btn.hide()
             self.stop_btn.hide()
-            if self.cfg.get("gameOnlyBuffer", False):
-                self.status_lbl.set_text(
-                    "Game-Only Buffer Standby (0 MB RAM / 0% GPU) — Will auto-start when a game launches."
+            if not preserve_status and self.cfg.get("gameOnlyBuffer", False):
+                self._apply_status(
+                    "Game-Only Buffer Standby (0 MB RAM / 0% GPU) — Will auto-start when a game launches.",
+                    is_error=False,
                 )
 
     def on_setting_changed(self, *_args):
@@ -2060,14 +3155,50 @@ class NullClipsWindow(Gtk.Window):
             self.set_status(f"Folder error: {e}")
 
     def on_start_buffer(self, _btn=None):
-        if not shutil.which("gpu-screen-recorder"):
-            self.set_status("gpu-screen-recorder missing — click 'Install Dependencies' above.")
+        if self._starting_buffer:
             return
+        if not shutil.which("gpu-screen-recorder"):
+            self.set_status("gpu-screen-recorder missing — click 'Install Dependencies' above.", is_error=True)
+            return
+        cap_info = check_gsr_drm_capabilities()
+        if cap_info["needs_cap"]:
+            self.refresh_drm_cap_warning(force_show=True)
+            self.set_status(
+                "Missing cap_sys_admin+ep on gpu-screen-recorder — click 'Fix DRM Permissions' above.",
+                is_error=True,
+            )
+            return
+
         self.on_setting_changed()
-        pid = start_gsr_replay_buffer(self.cfg, prefer_direct_screen=False)
-        self.sync_ui_state()
-        if pid <= 0:
-            self.set_status("Failed to start gpu-screen-recorder.")
+        self._starting_buffer = True
+        self.start_btn.set_sensitive(False)
+        self.start_btn.set_label("Starting & Verifying...")
+        self.set_status("Starting Replay Buffer and verifying gpu-screen-recorder stays alive...")
+
+        def worker():
+            res = start_gsr_replay_buffer(self.cfg, prefer_direct_screen=True, verify_seconds=1.6)
+            GLib.idle_add(self._on_start_buffer_done, res)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_start_buffer_done(self, res: dict):
+        self._starting_buffer = False
+        self.start_btn.set_sensitive(True)
+        if res.get("ok"):
+            self.refresh_drm_cap_warning()
+            self.sync_ui_state()
+        else:
+            self.sync_ui_state(preserve_status=True)
+            if res.get("needs_cap"):
+                self.refresh_drm_cap_warning(force_show=True)
+            err_msg = res.get("error") or "Failed to start gpu-screen-recorder."
+            self.set_status(err_msg, is_error=True)
+            send_desktop_notification(
+                "null-clips · Replay Buffer Failed",
+                err_msg,
+                enabled=bool(self.cfg.get("osdNotifications", True)),
+            )
+        return False
 
     def on_stop_buffer(self, _btn=None):
         stop_all_gsr_processes()
@@ -2076,19 +3207,40 @@ class NullClipsWindow(Gtk.Window):
         GLib.timeout_add(500, self.refresh_clips)
 
     def on_save_clip(self, _btn=None):
-        if get_running_gsr_pid() <= 0:
-            self.set_status("Start Replay Buffer first.")
+        gsr_pid = get_running_gsr_pid()
+        if gsr_pid <= 0 or not is_pid_alive(gsr_pid):
+            self.sync_ui_state(preserve_status=True)
+            cap_info = check_gsr_drm_capabilities()
+            if cap_info["needs_cap"]:
+                self.refresh_drm_cap_warning(force_show=True)
+                err = "Cannot save clip — replay buffer is not running (missing cap_sys_admin+ep)."
+            else:
+                last_err = read_gsr_last_error()
+                err = (
+                    f"Cannot save clip — gpu-screen-recorder is not running ({last_err})."
+                    if last_err
+                    else "Cannot save clip — replay buffer is not running. Start Replay Buffer first."
+                )
+            self.set_status(err, is_error=True)
+            send_desktop_notification(
+                "null-clips · Save Failed",
+                err,
+                enabled=bool(self.cfg.get("osdNotifications", True)),
+            )
             return
+
         sec = int(self.cfg.get("seconds", "30"))
         self.set_status(f"Saving last {sec}s clip...")
 
         def worker():
-            newest = save_replay_clip_file(self.cfg)
-            GLib.idle_add(self.on_clip_saved_ui, newest, sec)
+            newest, err_msg = save_replay_clip_with_status(self.cfg)
+            GLib.idle_add(self.on_clip_saved_ui, newest, err_msg, sec)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def on_clip_saved_ui(self, newest, sec: int):
+    def on_clip_saved_ui(self, newest, err_msg: str, sec: int):
+        if err_msg == "locked":
+            return False
         self.clip_tags = load_json_dict(TAGS_PATH)
         self.shared_links = load_json_dict(LINKS_PATH)
         self.refresh_clips()
@@ -2101,7 +3253,13 @@ class NullClipsWindow(Gtk.Window):
             else:
                 self.set_status(f"Saved [{game}] {newest.name} ({dur:.1f}s)")
         else:
-            self.set_status(f"Saved {sec}s clip to {self.output_dir}")
+            self.sync_ui_state(preserve_status=True)
+            if check_gsr_drm_capabilities()["needs_cap"]:
+                self.refresh_drm_cap_warning(force_show=True)
+            self.set_status(
+                f"Save failed: {err_msg or 'gpu-screen-recorder did not write a clip.'}",
+                is_error=True,
+            )
         return False
 
     def on_edit_tag(self, file_path: Path):
@@ -2167,12 +3325,34 @@ class NullClipsWindow(Gtk.Window):
 
     def on_install_deps(self, _btn):
         user = os.environ.get("USER", "")
-        cmd = f"{detect_distro_install_cmd()}; chmod a+r /dev/input/event* || true; usermod -aG input {user} || true"
-        self.set_status("Installing dependencies...")
-        threading.Thread(
-            target=lambda: subprocess.run(["pkexec", "sh", "-c", cmd], check=False),
-            daemon=True,
-        ).start()
+        setcap_bin = find_cap_tool("setcap") or "setcap"
+        gsr_cap_snippet = (
+            f'GSR=$(command -v gpu-screen-recorder || true); '
+            f'[ -n "$GSR" ] && "{setcap_bin}" cap_sys_admin+ep "$(readlink -f "$GSR")" || true; '
+            f'KMS=$(command -v gsr-kms-server || true); '
+            f'[ -n "$KMS" ] && "{setcap_bin}" cap_sys_admin+ep "$(readlink -f "$KMS")" || true'
+        )
+        cmd = (
+            f"{detect_distro_install_cmd()}; "
+            f"{gsr_cap_snippet}; "
+            f"chmod a+r /dev/input/event* || true; "
+            f"usermod -aG input {user} || true"
+        )
+        self.set_status("Installing dependencies and applying DRM capabilities...")
+
+        def worker():
+            res = subprocess.run(["pkexec", "sh", "-c", cmd], check=False)
+            GLib.idle_add(self._on_install_deps_done, res.returncode == 0)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_install_deps_done(self, ok: bool):
+        self.refresh_drm_cap_warning()
+        if ok:
+            self.set_status("Dependencies installed and DRM capabilities configured.")
+        else:
+            self.set_status("Dependency installation was cancelled or failed.", is_error=True)
+        return False
 
     def start_evdev_thread(self):
         event_struct = struct.Struct("llHHi")
@@ -2214,8 +3394,7 @@ class NullClipsWindow(Gtk.Window):
     def on_key_press(self, _widget, event):
         keyname = Gdk.keyval_name(event.keyval)
         if keyname and keyname.lower() == str(self.cfg.get("hotkey", "F8")).lower():
-            if get_running_gsr_pid() > 0:
-                self.on_save_clip()
+            self.on_save_clip()
             return True
         return False
 

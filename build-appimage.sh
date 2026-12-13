@@ -14,9 +14,9 @@ import os
 from pathlib import Path
 
 root = Path.cwd()
-src_path = root / "null_clips_gtk_v1.py"
+src_path = root / "null-clips.py"
 if not src_path.exists():
-    src_path = root / "null-clips.py"
+    src_path = root / "null_clips_gtk_v1.py"
 src_bytes = src_path.read_bytes()
 
 # 303-byte ELF64 x86_64 Type-2 AppImage stub (AI\x02 at offset 8, splits on #__NC_PY__\n)

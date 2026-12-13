@@ -9,3 +9,7 @@ public/assets/
 .env*
 __pycache__/
 *.pyc
+*.AppImage
+*.pkg.tar.zst
+pkg/
+src/

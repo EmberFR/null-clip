@@ -1,16 +1,112 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # null-clips — Local Source Installer & Desktop Launcher Setup
-# Default: Builds & installs directly from the local repository source using
-#          bun or npm (no prebuilt binary required).
+# Default: Installs the native GTK3 desktop app from the local repository source
+#          and configures DRM capabilities (cap_sys_admin+ep) for gpu-screen-recorder.
 # Optional: Pass --release to fetch the prebuilt AppImage from GitHub Releases.
 # ==============================================================================
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_DIR="$HOME/.local/bin"
+CONFIG_DIR="$HOME/.config/null-clips"
 REPO="EmberFR/null-clip"
 RELEASE_URL="https://github.com/${REPO}/releases/latest/download/null-clips.AppImage"
+
+find_cap_tool() {
+  local tool="$1"
+  if command -v "$tool" >/dev/null 2>&1; then
+    command -v "$tool"
+    return 0
+  fi
+  for p in "/usr/sbin/$tool" "/sbin/$tool" "/usr/bin/$tool" "/bin/$tool"; do
+    if [[ -x "$p" ]]; then
+      echo "$p"
+      return 0
+    fi
+  done
+  return 1
+}
+
+apply_gsr_drm_caps() {
+  local gsr_bin gsr_real getcap_bin setcap_bin cap_out kms_bin kms_real
+  gsr_bin="$(command -v gpu-screen-recorder || true)"
+  if [[ -z "$gsr_bin" ]]; then
+    echo "==> Note: gpu-screen-recorder is not installed yet."
+    echo "    After installing it, run: sudo setcap cap_sys_admin+ep \$(which gpu-screen-recorder)"
+    return 0
+  fi
+
+  gsr_real="$(readlink -f "$gsr_bin" 2>/dev/null || echo "$gsr_bin")"
+  getcap_bin="$(find_cap_tool getcap || true)"
+  setcap_bin="$(find_cap_tool setcap || true)"
+
+  if [[ -n "$getcap_bin" ]]; then
+    cap_out="$("$getcap_bin" "$gsr_real" 2>/dev/null || true)"
+    if [[ "$cap_out" == *"cap_sys_admin"* ]] && [[ "$cap_out" =~ (ep|pe) ]]; then
+      echo "==> gpu-screen-recorder already has cap_sys_admin+ep ($gsr_real)"
+      return 0
+    fi
+  fi
+
+  if [[ -z "$setcap_bin" ]]; then
+    echo "==> Warning: 'setcap' (libcap) not found. Install libcap and run:"
+    echo "    sudo setcap cap_sys_admin+ep $gsr_real"
+    return 0
+  fi
+
+  echo "==> Applying DRM capture capability (cap_sys_admin+ep) to $gsr_real..."
+  if [[ "$(id -u)" -eq 0 ]]; then
+    "$setcap_bin" cap_sys_admin+ep "$gsr_real" || echo "==> Warning: setcap failed on $gsr_real"
+  else
+    sudo "$setcap_bin" cap_sys_admin+ep "$gsr_real" || echo "==> Warning: sudo setcap failed — run manually: sudo setcap cap_sys_admin+ep \$(which gpu-screen-recorder)"
+  fi
+
+  # Also ensure gsr-kms-server (if shipped separately by distro) has cap_sys_admin+ep
+  kms_bin="$(command -v gsr-kms-server || true)"
+  if [[ -n "$kms_bin" ]]; then
+    kms_real="$(readlink -f "$kms_bin" 2>/dev/null || echo "$kms_bin")"
+    if [[ "$kms_real" != "$gsr_real" ]]; then
+      local kms_cap=""
+      [[ -n "$getcap_bin" ]] && kms_cap="$("$getcap_bin" "$kms_real" 2>/dev/null || true)"
+      if [[ "$kms_cap" != *"cap_sys_admin"* ]]; then
+        if [[ "$(id -u)" -eq 0 ]]; then
+          "$setcap_bin" cap_sys_admin+ep "$kms_real" || true
+        else
+          sudo "$setcap_bin" cap_sys_admin+ep "$kms_real" || true
+        fi
+      fi
+    fi
+  fi
+
+  if [[ -n "$getcap_bin" ]]; then
+    cap_out="$("$getcap_bin" "$gsr_real" 2>/dev/null || true)"
+    if [[ "$cap_out" == *"cap_sys_admin"* ]] && [[ "$cap_out" =~ (ep|pe) ]]; then
+      echo "==> Verified DRM capability: $cap_out"
+    else
+      echo "==> Warning: cap_sys_admin+ep not detected on $gsr_real. Run: sudo setcap cap_sys_admin+ep \$(which gpu-screen-recorder)"
+    fi
+  fi
+}
+
+record_install_commit() {
+  if command -v git >/dev/null 2>&1 && git -C "$SCRIPT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    local head_sha file_sha
+    head_sha="$(git -C "$SCRIPT_DIR" rev-parse HEAD 2>/dev/null || true)"
+    file_sha="$(git -C "$SCRIPT_DIR" log -n 1 --format=%H -- null-clips.py 2>/dev/null || true)"
+    if [[ -n "$head_sha" ]]; then
+      mkdir -p "$CONFIG_DIR"
+      cat > "$CONFIG_DIR/update_state.json" <<EOF
+{
+  "installedVersion": "1.0.0",
+  "installedCommit": "$head_sha",
+  "installedFileCommit": "${file_sha:-$head_sha}",
+  "updatedAt": $(date +%s)
+}
+EOF
+    fi
+  fi
+}
 
 mkdir -p "$INSTALL_DIR"
 mkdir -p "$HOME/.local/share/applications"
@@ -33,6 +129,8 @@ if [[ "${1:-}" == "--release" ]]; then
   echo "==> Downloading prebuilt null-clips.AppImage from GitHub Releases..."
   curl -fL "$RELEASE_URL" -o "$TMP_APPIMAGE"
   chmod +x "$TMP_APPIMAGE"
+
+  apply_gsr_drm_caps
 
   if command -v shelly >/dev/null 2>&1; then
     echo "==> Registering AppImage with Shelly..."
@@ -64,6 +162,9 @@ fi
 echo "==> Installing native GTK3 null-clips desktop app from $SCRIPT_DIR/null-clips.py..."
 cp "$SCRIPT_DIR/null-clips.py" "$INSTALL_DIR/null-clips"
 chmod +x "$INSTALL_DIR/null-clips"
+
+apply_gsr_drm_caps
+record_install_commit
 
 cat > "$HOME/.local/share/applications/null-clips.desktop" <<EOF
 [Desktop Entry]

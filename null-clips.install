@@ -1,0 +1,14 @@
+post_install() {
+  if command -v gpu-screen-recorder >/dev/null 2>&1 && command -v setcap >/dev/null 2>&1; then
+    gsr_real="$(readlink -f "$(command -v gpu-screen-recorder)" 2>/dev/null || command -v gpu-screen-recorder)"
+    setcap cap_sys_admin+ep "$gsr_real" 2>/dev/null || true
+    if command -v gsr-kms-server >/dev/null 2>&1; then
+      kms_real="$(readlink -f "$(command -v gsr-kms-server)" 2>/dev/null || command -v gsr-kms-server)"
+      setcap cap_sys_admin+ep "$kms_real" 2>/dev/null || true
+    fi
+  fi
+}
+
+post_upgrade() {
+  post_install
+}
