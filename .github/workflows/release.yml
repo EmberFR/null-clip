@@ -1,0 +1,58 @@
+name: Build & Publish AppImage Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build/update (e.g. v1.0.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Python and shell scripts
+        run: |
+          python3 -m py_compile null-clips.py
+          bash -n install.sh
+          bash -n build-appimage.sh
+          bash -n null-clips.install
+
+      - name: Build standalone ELF64 Type-2 AppImages
+        run: |
+          bash ./build-appimage.sh
+          ls -lh null-clips.AppImage null-clips-x86_64.AppImage
+          ./null-clips.AppImage --version
+          ./null-clips.AppImage --appimage-updateinfo
+
+      - name: Determine release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub Release with AppImage assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" null-clips.AppImage null-clips-x86_64.AppImage --clobber
+          else
+            gh release create "$TAG" \
+              null-clips.AppImage null-clips-x86_64.AppImage \
+              --title "Null Clips ${TAG}" \
+              --generate-notes
+          fi

@@ -91,14 +91,16 @@ apply_gsr_drm_caps() {
 
 record_install_commit() {
   if command -v git >/dev/null 2>&1 && git -C "$SCRIPT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    local head_sha file_sha
+    local head_sha file_sha app_ver
     head_sha="$(git -C "$SCRIPT_DIR" rev-parse HEAD 2>/dev/null || true)"
     file_sha="$(git -C "$SCRIPT_DIR" log -n 1 --format=%H -- null-clips.py 2>/dev/null || true)"
+    app_ver="$(sed -nE 's/^APP_VERSION[[:space:]]*=[[:space:]]*"([^"]+)"/\1/p' "$SCRIPT_DIR/null-clips.py" | head -n 1)"
+    app_ver="${app_ver:-1.0.1}"
     if [[ -n "$head_sha" ]]; then
       mkdir -p "$CONFIG_DIR"
       cat > "$CONFIG_DIR/update_state.json" <<EOF
 {
-  "installedVersion": "1.0.0",
+  "installedVersion": "$app_ver",
   "installedCommit": "$head_sha",
   "installedFileCommit": "${file_sha:-$head_sha}",
   "updatedAt": $(date +%s)
@@ -152,7 +154,7 @@ Icon=null-clips
 Terminal=false
 Categories=AudioVideo;Recorder;
 StartupWMClass=null-clips
-X-AppImage-Version=1.0.0
+X-AppImage-Version=1.0.1
 EOF
   echo "==> Installed release AppImage to $APPIMAGE_DEST"
   exit 0

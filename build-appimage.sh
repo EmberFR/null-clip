@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# null-clips — Standalone Native GTK3 ELF64 Type-2 AppImage Builder (v1.0.0)
+# null-clips — Standalone Native GTK3 ELF64 Type-2 AppImage Builder (v1.0.1)
 # Uses the FUSE-free 303-byte ELF64 Type-2 stub (AI\x02 at offset 8) +
 # open-source MIT GTK3 runtime (#__NC_PY__) for native Linux & Shelly support.
 # ==============================================================================

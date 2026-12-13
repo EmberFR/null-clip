@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# null-clips — Ultra-Lightweight Native Linux GPU Replay Buffer & 30s MP4 Clipper (v1.0.0)
+# null-clips — Ultra-Lightweight Native Linux GPU Replay Buffer & 30s MP4 Clipper (v1.0.1)
 # Debloated architecture:
 # - Headless background daemon runs BEFORE importing GTK3 (~5 MB RAM, 0 MB GUI overhead when closed)
 # - Strictly enforces 30-second replay clips (no disk-buffer multi-minute videos)
@@ -28,7 +28,7 @@ import subprocess
 import threading
 from pathlib import Path
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 GITHUB_REPO = "EmberFR/null-clip"
 
 DESKTOP_ENTRY_CONTENT = """[Desktop Entry]
@@ -43,7 +43,7 @@ Terminal=false
 Categories=AudioVideo;Video;Recorder;Utility;
 StartupWMClass=null-clips
 X-AppImage-Name=null-clips
-X-AppImage-Version=1.0.0
+X-AppImage-Version=1.0.1
 X-AppImage-Arch=x86_64
 """
 

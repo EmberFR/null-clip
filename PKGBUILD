@@ -1,6 +1,6 @@
 # Maintainer: EmberFR <https://github.com/EmberFR/null-clip>
 pkgname=null-clips-git
-pkgver=1.0.0
+pkgver=1.0.1
 pkgrel=1
 pkgdesc="Open-source Linux GPU replay buffer & MP4 game clipper (gpu-screen-recorder + FFmpeg)"
 arch=('x86_64')

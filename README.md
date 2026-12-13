@@ -159,7 +159,7 @@ null-clips --save-clip     Trigger an immediate clip save, game-tag rename, and 
 null-clips --check-update  Check EmberFR/null-clip on GitHub for new releases or commits
 null-clips --update        Download, validate, and apply the latest update (--force to reinstall)
 null-clips --quit          Stop the background daemon and all gpu-screen-recorder processes
-null-clips --version       Print current version (v1.0.0)
+null-clips --version       Print current version (v1.0.1)
 null-clips --help          Show available CLI flags
 ```
 
